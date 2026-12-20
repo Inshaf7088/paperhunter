@@ -3,7 +3,9 @@ import {
   aiSearchQuestions,
   hasGeminiApiKey,
   isBusyError,
+  isNetworkError,
   isNoKeyError,
+  NETWORK_ERROR_MESSAGE,
   NO_GEMINI_KEY_MESSAGE,
 } from '../lib/gemini.js'
 import PdfPageModal from './PdfPageModal.jsx'
@@ -160,6 +162,8 @@ function SearchTab({
     } catch (err) {
       if (isNoKeyError(err)) {
         setKeyMessage(NO_GEMINI_KEY_MESSAGE)
+      } else if (isNetworkError(err) || err?.code === 'NETWORK_ERROR') {
+        setError(NETWORK_ERROR_MESSAGE)
       } else {
         setError(
           isBusyError(err)

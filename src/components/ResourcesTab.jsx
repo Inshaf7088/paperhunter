@@ -13,6 +13,7 @@ function ResourcesTab({ subjectId, papers, noteTopics = [], onSaved }) {
   const [status, setStatus] = useState(null)
   const [notice, setNotice] = useState(null)
   const [error, setError] = useState(null)
+  const [warning, setWarning] = useState(null)
   const [keyMessage, setKeyMessage] = useState(null)
 
   function getAllowedTopics() {
@@ -38,14 +39,26 @@ function ResourcesTab({ subjectId, papers, noteTopics = [], onSaved }) {
 
     setBusy(true)
     setError(null)
+    setWarning(null)
     setNotice(null)
 
     try {
       for (const file of files) {
         const paperName = file.name.replace(/\.pdf$/i, '')
         setStatus(`Extracting ${file.name}...`)
-        const extracted = await extractQuestions(file, paperName, allowedTopics, setNotice)
+        const { questions: extracted, warning: missingWarning } = await extractQuestions(
+          file,
+          paperName,
+          allowedTopics,
+          setNotice,
+        )
+        setNotice('Saving...')
         await savePaper(subjectId, paperName, extracted, { file })
+        if (missingWarning) {
+          setWarning(
+            `Saved ${extracted.length} questions. Some questions may be missing (network error). Click Re-extract to try again.`,
+          )
+        }
         setStatus(`Saved ${paperName}: ${extracted.length} questions.`)
       }
       await onSaved()
@@ -118,6 +131,7 @@ function ResourcesTab({ subjectId, papers, noteTopics = [], onSaved }) {
 
     setBusy(true)
     setError(null)
+    setWarning(null)
     setStatus(`Loading ${paper.name}...`)
 
     try {
@@ -129,14 +143,25 @@ function ResourcesTab({ subjectId, papers, noteTopics = [], onSaved }) {
 
       const allowedTopics = getAllowedTopics()
       setStatus(`Re-extracting ${paper.name}...`)
-      const extracted = await extractQuestions(blob, paper.name, allowedTopics, setNotice)
+      const { questions: extracted, warning: missingWarning } = await extractQuestions(
+        blob,
+        paper.name,
+        allowedTopics,
+        setNotice,
+      )
 
+      setNotice('Saving...')
       await deletePaper(subjectId, paper)
       await savePaper(subjectId, paper.name, extracted, {
         file: blob,
         paperId: paper.id,
         createdAt: paper.createdAt,
       })
+      if (missingWarning) {
+        setWarning(
+          `Saved ${extracted.length} questions. Some questions may be missing (network error). Click Re-extract to try again.`,
+        )
+      }
       await onSaved()
       setStatus(`Saved ${paper.name}: ${extracted.length} questions.`)
     } catch (err) {
@@ -188,6 +213,7 @@ function ResourcesTab({ subjectId, papers, noteTopics = [], onSaved }) {
         {status && !error && <p className="status">{status}</p>}
         {notice && <p className="status">{notice}</p>}
         {error && <p className="error">{error}</p>}
+        {warning && <p className="key-message">{warning}</p>}
         {keyMessage && <p className="key-message">{keyMessage}</p>}
       </div>
 

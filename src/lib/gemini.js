@@ -39,11 +39,36 @@ export function isNoKeyError(error) {
 }
 
 const MODELS = ['gemini-3.5-flash-lite', 'gemini-3.5-flash']
-const RETRY_DELAYS_MS = [3000, 6000, 9000]
+const RETRY_DELAYS_MS = [2000, 5000, 10000, 20000]
+const INLINE_PDF_MAX_BYTES = 4 * 1024 * 1024
+export const NETWORK_ERROR_MESSAGE =
+  'Network problem while talking to Gemini. Check your internet and try again.'
+
+const NETWORK_ERROR_PATTERNS = [
+  'failed to fetch',
+  'networkerror',
+  'err_connection_closed',
+  'err_network',
+  'fetch failed',
+]
 
 export function isBusyError(error) {
   const text = `${error?.message ?? ''} ${error?.status ?? ''} ${error?.code ?? ''}`
   return text.includes('503') || text.includes('UNAVAILABLE')
+}
+
+export function isNetworkError(error) {
+  const text =
+    `${error?.message ?? ''} ${error?.cause?.message ?? ''} ${error?.code ?? ''}`.toLowerCase()
+  return NETWORK_ERROR_PATTERNS.some((pattern) => text.includes(pattern))
+}
+
+function normalizeError(error) {
+  if (!isNetworkError(error)) return error
+  const friendly = new Error(NETWORK_ERROR_MESSAGE)
+  friendly.code = 'NETWORK_ERROR'
+  friendly.cause = error
+  return friendly
 }
 
 function sleep(ms) {
@@ -135,18 +160,69 @@ async function generateWithFallback(contents, onStatus, responseSchema) {
         if (showedBusy) onStatus?.(null)
         return response
       } catch (error) {
-        if (!isBusyError(error)) throw error
+        const retryable = isBusyError(error) || isNetworkError(error)
+        if (!retryable) throw normalizeError(error)
         lastError = error
         if (attempt === RETRY_DELAYS_MS.length) break
         showedBusy = true
-        onStatus?.('Gemini is busy, retrying...')
+        onStatus?.(
+          isNetworkError(error)
+            ? 'Network problem, retrying...'
+            : 'Gemini is busy, retrying...',
+        )
         await sleep(RETRY_DELAYS_MS[attempt])
       }
     }
   }
 
   if (showedBusy) onStatus?.(null)
-  throw lastError
+  throw normalizeError(lastError)
+}
+
+async function buildPdfPart(file) {
+  if ((file?.size ?? 0) <= INLINE_PDF_MAX_BYTES) {
+    const base64 = await fileToBase64(file)
+    return { inlineData: { mimeType: 'application/pdf', data: base64 } }
+  }
+
+  const ai = getClient()
+  try {
+    const uploaded = await ai.files.upload({
+      file,
+      config: { mimeType: 'application/pdf' },
+    })
+    let info = uploaded
+    while (info?.state && info.state !== 'ACTIVE') {
+      if (info.state === 'FAILED') {
+        throw new Error('Could not read this PDF.')
+      }
+      await sleep(2000)
+      info = await ai.files.get({ name: uploaded.name })
+    }
+    return {
+      fileData: { mimeType: 'application/pdf', fileUri: info?.uri ?? uploaded.uri },
+    }
+  } catch (error) {
+    throw normalizeError(error)
+  }
+}
+
+function questionKey(question) {
+  const no = String(question?.question_no ?? '').trim().toLowerCase()
+  if (no) return `no:${no}`
+  return `text:${String(question?.text ?? '').trim().toLowerCase().slice(0, 80)}`
+}
+
+function mergeMissingQuestions(existing, extra) {
+  const seen = new Set(existing.map(questionKey))
+  const merged = [...existing]
+  for (const question of extra) {
+    const key = questionKey(question)
+    if (seen.has(key)) continue
+    seen.add(key)
+    merged.push(question)
+  }
+  return merged
 }
 
 async function generateJsonWithRetry(
@@ -181,17 +257,22 @@ async function generateJsonWithRetry(
   throw error
 }
 
-export async function extractQuestions(file, paperName, allowedTopics = [], onStatus) {
-  const base64 = await fileToBase64(file)
+const COMPLETENESS_PROMPT = (existingSummary) => `You are checking an exam paper PDF for missing questions.
+Here is the JSON list of questions already extracted:
+${existingSummary}
 
-  const { parsed: questions, response } = await generateJsonWithRetry(
+Compare this list with the full PDF. Return ONLY a JSON array of questions that are in the PDF but missing from the list, using the same object shape. If none are missing, return [].
+No explanation, no markdown fences.`
+
+export async function extractQuestions(file, paperName, allowedTopics = [], onStatus) {
+  onStatus?.('Reading paper...')
+  const pdfPart = await buildPdfPart(file)
+
+  const { parsed: initial, response } = await generateJsonWithRetry(
     [
       {
         role: 'user',
-        parts: [
-          { inlineData: { mimeType: 'application/pdf', data: base64 } },
-          { text: EXTRACT_QUESTIONS_PROMPT(allowedTopics) },
-        ],
+        parts: [pdfPart, { text: EXTRACT_QUESTIONS_PROMPT(allowedTopics) }],
       },
     ],
     onStatus,
@@ -204,21 +285,53 @@ export async function extractQuestions(file, paperName, allowedTopics = [], onSt
 
   console.log('finishReason:', response.candidates?.[0]?.finishReason)
   console.log('usageMetadata:', response.usageMetadata)
-  console.log('parsed questions:', questions.length)
-  return questions.map((q) => ({ ...q, paper_name: paperName }))
+  console.log('parsed questions:', initial.length)
+
+  let questions = initial
+  let warning = false
+
+  try {
+    onStatus?.('Checking for missing questions...')
+    const summary = JSON.stringify(
+      initial.map((q) => ({
+        question_no: q?.question_no ?? '',
+        text: String(q?.text ?? '').slice(0, 120),
+      })),
+    )
+    const { parsed: extra } = await generateJsonWithRetry(
+      [
+        {
+          role: 'user',
+          parts: [pdfPart, { text: COMPLETENESS_PROMPT(summary) }],
+        },
+      ],
+      onStatus,
+      {
+        responseSchema: QUESTION_SCHEMA,
+        validate: Array.isArray,
+        errorMessage: 'Could not check for missing questions.',
+      },
+    )
+    questions = mergeMissingQuestions(initial, extra)
+  } catch (error) {
+    if (isNoKeyError(error)) throw error
+    warning = true
+  }
+
+  return {
+    questions: questions.map((q) => ({ ...q, paper_name: paperName })),
+    warning,
+  }
 }
 
 export async function extractTopicsFromNotes(file, onStatus) {
-  const base64 = await fileToBase64(file)
+  const pdfPart = await buildPdfPart(file)
 
   const { parsed } = await generateJsonWithRetry(
     [
       {
         role: 'user',
-        parts: [
-          { inlineData: { mimeType: 'application/pdf', data: base64 } },
-          { text: EXTRACT_TOPICS_PROMPT },
-        ],
+        parts: [pdfPart, { text: EXTRACT_TOPICS_PROMPT }],
       },
     ],
     onStatus,
