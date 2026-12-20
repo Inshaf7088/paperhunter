@@ -20,6 +20,7 @@ section ("MCQ" | "Structured" | "Essay"),
 page (page number in the PDF where the question starts),
 has_figure (true/false).
 Copy the FULL question text, never shorten or use "...".
+Write all math in plain text. Do NOT use LaTeX or backslashes. Write Greek letters as words or symbols (alpha, theta, π, θ), fractions as a/b, powers as x^2, roots as sqrt(x).
 Do not skip any question or sub-question. It is better to include too many than to miss one.${topicRule}
 No explanation, no markdown fences.`
 }

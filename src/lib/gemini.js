@@ -59,9 +59,69 @@ function fileToBase64(file) {
   })
 }
 
-async function generateWithFallback(contents, onStatus) {
+export function safeJsonParse(text) {
+  let clean = String(text ?? '').trim()
+  const fence = clean.match(/^```(?:json)?\s*([\s\S]*?)\s*```$/i)
+  if (fence) clean = fence[1].trim()
+
+  try {
+    return JSON.parse(clean)
+  } catch {
+    // Gemini sometimes writes LaTeX backslashes such as \alpha inside JSON strings.
+    const repaired = clean
+      .replace(/\\(?!["\\/bfnrtu])/g, '\\\\')
+      .replace(/\\u(?![0-9a-fA-F]{4})/g, '\\\\u')
+    return JSON.parse(repaired)
+  }
+}
+
+const QUESTION_SCHEMA = {
+  type: 'ARRAY',
+  items: {
+    type: 'OBJECT',
+    properties: {
+      question_no: { type: 'STRING' },
+      text: { type: 'STRING' },
+      topics: { type: 'ARRAY', items: { type: 'STRING' } },
+      marks: { type: 'NUMBER', nullable: true },
+      section: { type: 'STRING', enum: ['MCQ', 'Structured', 'Essay'] },
+      page: { type: 'INTEGER', nullable: true },
+      has_figure: { type: 'BOOLEAN' },
+    },
+    required: ['question_no', 'text', 'topics', 'section', 'page', 'has_figure'],
+  },
+}
+
+const TOPIC_SCHEMA = {
+  type: 'ARRAY',
+  items: {
+    type: 'OBJECT',
+    properties: {
+      topic: { type: 'STRING' },
+      subtopics: { type: 'ARRAY', items: { type: 'STRING' } },
+    },
+    required: ['topic', 'subtopics'],
+  },
+}
+
+const SEARCH_SCHEMA = {
+  type: 'ARRAY',
+  items: {
+    type: 'OBJECT',
+    properties: {
+      index: { type: 'INTEGER' },
+      reason: { type: 'STRING' },
+    },
+    required: ['index', 'reason'],
+  },
+}
+
+const MAX_PARSE_RETRIES = 2
+
+async function generateWithFallback(contents, onStatus, responseSchema) {
   const ai = getClient()
   let lastError = null
+  let showedBusy = false
 
   for (const model of MODELS) {
     for (let attempt = 0; attempt <= RETRY_DELAYS_MS.length; attempt += 1) {
@@ -69,28 +129,62 @@ async function generateWithFallback(contents, onStatus) {
         const response = await ai.models.generateContent({
           model,
           contents,
-          config: { responseMimeType: 'application/json' },
+          config: { responseMimeType: 'application/json', responseSchema },
         })
 
+        if (showedBusy) onStatus?.(null)
         return response
       } catch (error) {
         if (!isBusyError(error)) throw error
         lastError = error
         if (attempt === RETRY_DELAYS_MS.length) break
+        showedBusy = true
         onStatus?.('Gemini is busy, retrying...')
         await sleep(RETRY_DELAYS_MS[attempt])
-        onStatus?.(null)
       }
     }
   }
 
+  if (showedBusy) onStatus?.(null)
   throw lastError
+}
+
+async function generateJsonWithRetry(
+  contents,
+  onStatus,
+  { responseSchema, validate, errorMessage },
+) {
+  let lastError = null
+
+  for (let attempt = 0; attempt <= MAX_PARSE_RETRIES; attempt += 1) {
+    const response = await generateWithFallback(contents, onStatus, responseSchema)
+    const text = response.text
+
+    try {
+      const parsed = safeJsonParse(text)
+      if (!validate(parsed)) {
+        throw new Error('Unexpected AI response shape.')
+      }
+      return { parsed, response }
+    } catch (error) {
+      lastError = error
+      if (attempt < MAX_PARSE_RETRIES) {
+        onStatus?.('Fixing the AI response, retrying...')
+      }
+    }
+  }
+
+  onStatus?.(null)
+  const error = new Error(errorMessage)
+  error.code = 'PARSE_FAILED'
+  error.cause = lastError
+  throw error
 }
 
 export async function extractQuestions(file, paperName, allowedTopics = [], onStatus) {
   const base64 = await fileToBase64(file)
 
-  const response = await generateWithFallback(
+  const { parsed: questions, response } = await generateJsonWithRetry(
     [
       {
         role: 'user',
@@ -101,13 +195,15 @@ export async function extractQuestions(file, paperName, allowedTopics = [], onSt
       },
     ],
     onStatus,
+    {
+      responseSchema: QUESTION_SCHEMA,
+      validate: Array.isArray,
+      errorMessage: 'Could not read this paper, please click Re-extract',
+    },
   )
 
-  const text = response.text
-  const questions = JSON.parse(text)
   console.log('finishReason:', response.candidates?.[0]?.finishReason)
   console.log('usageMetadata:', response.usageMetadata)
-  console.log('response.text.length:', text.length)
   console.log('parsed questions:', questions.length)
   return questions.map((q) => ({ ...q, paper_name: paperName }))
 }
@@ -115,7 +211,7 @@ export async function extractQuestions(file, paperName, allowedTopics = [], onSt
 export async function extractTopicsFromNotes(file, onStatus) {
   const base64 = await fileToBase64(file)
 
-  const response = await generateWithFallback(
+  const { parsed } = await generateJsonWithRetry(
     [
       {
         role: 'user',
@@ -126,12 +222,12 @@ export async function extractTopicsFromNotes(file, onStatus) {
       },
     ],
     onStatus,
+    {
+      responseSchema: TOPIC_SCHEMA,
+      validate: Array.isArray,
+      errorMessage: 'Could not read this note, please upload it again.',
+    },
   )
-
-  const parsed = JSON.parse(response.text)
-  if (!Array.isArray(parsed)) {
-    throw new Error('Could not understand the AI response.')
-  }
 
   return parsed
     .map((item) => ({
@@ -166,15 +262,15 @@ ${list}
 Return ONLY a JSON array of objects: {index: number, reason: string (max 10 words)} for EVERY question related to the topic the student mentioned, including indirectly related ones (e.g. a humidity topic also matches sound speed in humid air).
 Sort by relevance, most relevant first. If nothing is related, return []. No markdown.`
 
-  const response = await generateWithFallback(
+  const { parsed } = await generateJsonWithRetry(
     [{ role: 'user', parts: [{ text: prompt }] }],
     onStatus,
+    {
+      responseSchema: SEARCH_SCHEMA,
+      validate: Array.isArray,
+      errorMessage: 'Could not read the AI search result.',
+    },
   )
-
-  const parsed = JSON.parse(response.text)
-  if (!Array.isArray(parsed)) {
-    throw new Error('Could not understand the AI response.')
-  }
 
   return parsed
     .map((item) => {
