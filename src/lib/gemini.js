@@ -85,19 +85,38 @@ function fileToBase64(file) {
 }
 
 export function safeJsonParse(text) {
+  // a. strip markdown code fences
   let clean = String(text ?? '').trim()
   const fence = clean.match(/^```(?:json)?\s*([\s\S]*?)\s*```$/i)
   if (fence) clean = fence[1].trim()
 
+  let lastError = null
+
+  // b. try a normal parse
   try {
     return JSON.parse(clean)
-  } catch {
-    // Gemini sometimes writes LaTeX backslashes such as \alpha inside JSON strings.
-    const repaired = clean
-      .replace(/\\(?!["\\/bfnrtu])/g, '\\\\')
-      .replace(/\\u(?![0-9a-fA-F]{4})/g, '\\\\u')
-    return JSON.parse(repaired)
+  } catch (error) {
+    lastError = error
   }
+
+  // c. repair invalid escapes: a backslash is valid only before " \ / b f n r t,
+  // or before u followed by 4 hex digits. Escape all other backslashes.
+  try {
+    const repaired = clean.replace(/\\(?!(?:["\\/bfnrt]|u[0-9a-fA-F]{4}))/g, '\\\\')
+    return JSON.parse(repaired)
+  } catch (error) {
+    lastError = error
+  }
+
+  // d. last try: remove all remaining backslashes
+  try {
+    return JSON.parse(clean.replace(/\\/g, ''))
+  } catch (error) {
+    lastError = error
+  }
+
+  // e. all attempts failed
+  throw lastError
 }
 
 const QUESTION_SCHEMA = {
@@ -262,6 +281,7 @@ Here is the JSON list of questions already extracted:
 ${existingSummary}
 
 Compare this list with the full PDF. Return ONLY a JSON array of questions that are in the PDF but missing from the list, using the same object shape. If none are missing, return [].
+Write all math in plain text. Do NOT use LaTeX or backslashes. Use alpha, theta, pi or the symbols α, θ, π; fractions as a/b; powers as x^2; roots as sqrt(x).
 No explanation, no markdown fences.`
 
 export async function extractQuestions(file, paperName, allowedTopics = [], onStatus) {
