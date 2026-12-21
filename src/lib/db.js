@@ -67,9 +67,13 @@ export async function listPapers(subjectId) {
     .sort((a, b) => b.createdAt - a.createdAt)
 }
 
-export async function getPaperFile(paperId) {
+export async function getPaperFileRecord(paperId) {
   const db = await dbPromise
-  const record = await db.get('files', paperId)
+  return (await db.get('files', paperId)) ?? null
+}
+
+export async function getPaperFile(paperId) {
+  const record = await getPaperFileRecord(paperId)
   return record?.blob ?? null
 }
 
@@ -78,13 +82,14 @@ export async function listStoredPaperIds() {
   return db.getAllKeys('files')
 }
 
-export async function savePaperFile(paperId, subjectId, fileName, blob) {
+export async function savePaperFile(paperId, subjectId, fileName, blob, extra = {}) {
   const db = await dbPromise
   await db.put('files', {
     id: paperId,
     subjectId,
     fileName,
     blob,
+    ...extra,
     createdAt: Date.now(),
   })
 }
@@ -125,7 +130,7 @@ export async function deleteNote(noteId) {
 }
 
 export async function savePaper(subjectId, paperName, extracted, options = {}) {
-  const { file = null, paperId = null, createdAt = null } = options
+  const { file = null, storedFile = null, paperId = null, createdAt = null } = options
   const db = await dbPromise
   const paper = {
     id: paperId ?? newId(),
@@ -147,18 +152,28 @@ export async function savePaper(subjectId, paperName, extracted, options = {}) {
     has_figure: Boolean(q.has_figure),
   }))
 
-  const storeNames = file ? ['papers', 'questions', 'files'] : ['papers', 'questions']
+  const filePayload = storedFile
+    ? {
+        fileName: storedFile.fileName,
+        kind: storedFile.kind,
+        blob: storedFile.blob,
+        ...(storedFile.images ? { images: storedFile.images } : {}),
+      }
+    : file
+      ? { fileName: file.name, kind: 'pdf', blob: file }
+      : null
+
+  const storeNames = filePayload ? ['papers', 'questions', 'files'] : ['papers', 'questions']
   const tx = db.transaction(storeNames, 'readwrite')
   await tx.objectStore('papers').put(paper)
   for (const question of questions) {
     await tx.objectStore('questions').put(question)
   }
-  if (file) {
+  if (filePayload) {
     await tx.objectStore('files').put({
       id: paper.id,
       subjectId,
-      fileName: file.name,
-      blob: file,
+      ...filePayload,
       createdAt: paper.createdAt,
     })
   }

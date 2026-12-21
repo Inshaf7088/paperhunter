@@ -6,6 +6,13 @@ import {
   NO_GEMINI_KEY_MESSAGE,
 } from '../lib/gemini.js'
 import { deleteNote, findNoteByName, saveNote } from '../lib/db.js'
+import {
+  ACCEPT_ATTRIBUTE,
+  DOCX_HINT,
+  UNSUPPORTED_FILE_MESSAGE,
+  UPLOAD_HINT,
+  groupFiles,
+} from '../lib/files.js'
 
 function NotesTab({ subjectId, notes, onChanged }) {
   const [busy, setBusy] = useState(false)
@@ -25,33 +32,40 @@ function NotesTab({ subjectId, notes, onChanged }) {
     }
     setKeyMessage(null)
 
+    const { groups, unsupported } = groupFiles(files)
+
     setBusy(true)
     setError(null)
     setStatus(null)
+
+    if (unsupported.length > 0) {
+      setError(UNSUPPORTED_FILE_MESSAGE)
+    }
 
     let saved = 0
     let skipped = 0
 
     try {
-      for (const file of files) {
-        const existing = await findNoteByName(subjectId, file.name)
+      for (const source of groups) {
+        const fileName = source.fileName
+        const existing = await findNoteByName(subjectId, fileName)
         if (existing) {
           skipped += 1
-          setStatus(`Skipped ${file.name} (already added).`)
+          setStatus(`Skipped ${fileName} (already added).`)
           continue
         }
 
-        setStatus(`Reading topics from ${file.name}...`)
+        setStatus(`Reading topics from ${fileName}...`)
         try {
-          const topics = await extractTopicsFromNotes(file, (msg) => setNotice(msg))
-          await saveNote(subjectId, file.name, topics)
+          const topics = await extractTopicsFromNotes(source, (msg) => setNotice(msg))
+          await saveNote(subjectId, fileName, topics)
           saved += 1
-          setStatus(`Saved ${file.name}: ${topics.length} topic${topics.length === 1 ? '' : 's'}.`)
+          setStatus(`Saved ${fileName}: ${topics.length} topic${topics.length === 1 ? '' : 's'}.`)
         } catch (err) {
           if (isNoKeyError(err)) {
             setKeyMessage(NO_GEMINI_KEY_MESSAGE)
           } else {
-            setError(`${file.name}: ${err.message || 'Could not read topics from this PDF.'}`)
+            setError(`${fileName}: ${err.message || 'Could not read topics from this file.'}`)
           }
         }
       }
@@ -86,19 +100,20 @@ function NotesTab({ subjectId, notes, onChanged }) {
       <div className="glass panel">
         <h2>Upload lecture notes</h2>
         <p className="muted">
-          Add your lecture notes as PDF files. Gemini reads the topics so the AI can match
-          them with past-paper questions.
+          {UPLOAD_HINT}. Gemini reads the topics so the AI can match them with
+          past-paper questions.
         </p>
+        <p className="muted small">{DOCX_HINT}</p>
 
         <label className={`upload${busy ? ' upload-busy' : ''}`}>
           <input
             type="file"
-            accept="application/pdf"
+            accept={ACCEPT_ATTRIBUTE}
             multiple
             onChange={handleFiles}
             disabled={busy}
           />
-          <span>{busy ? 'Working...' : 'Choose notes PDF files'}</span>
+          <span>{busy ? 'Working...' : 'Choose note files'}</span>
         </label>
 
         {status && <p className="status">{status}</p>}
@@ -110,7 +125,7 @@ function NotesTab({ subjectId, notes, onChanged }) {
       <div className="glass panel">
         <h2>Uploaded notes</h2>
         {notes.length === 0 ? (
-          <p className="muted">No notes yet. Upload a PDF to extract its topics.</p>
+          <p className="muted">No notes yet. Upload a note to extract its topics.</p>
         ) : (
           <div className="stack">
             {notes.map((note) => (

@@ -1,4 +1,4 @@
-export const EXTRACT_TOPICS_PROMPT = `You are given a university course lecture notes PDF.
+export const EXTRACT_TOPICS_PROMPT = `You are given university course lecture notes (PDF, images, text or Word file).
 Extract the topics covered and return ONLY a valid JSON array of objects with fields:
 topic (short standard textbook-style topic name, e.g. "Thermodynamics", "Recursion"),
 subtopics (array of short standard subtopic names covered under that topic).
@@ -12,12 +12,12 @@ export const EXTRACT_QUESTIONS_PROMPT = (allowedTopics = []) => {
       ? `\nExtract EVERY question and sub-question from the paper, regardless of topic. Never skip a question because it does not match the topic list. The topic list is ONLY for labelling: for each question choose the best matching topics from this list: ${allowedTopics.join(', ')}. If a question matches none of them, use a short textbook-style topic name of your own, or 'Other'.`
       : ''
 
-  return `You are given a university exam paper PDF.
+  return `You are given a university exam paper (PDF, images, text or Word file).
 Extract EVERY question and sub-question from the paper and return ONLY valid JSON array of objects with fields:
 question_no (e.g. "3(b)"), text (full question text),
 topics (array of short topic names), marks (number or null),
 section ("MCQ" | "Structured" | "Essay"),
-page (page number in the PDF where the question starts),
+page (page number in the PDF where the question starts; if the upload is images, the image number 1, 2, 3...; for plain text or Word files use null),
 has_figure (true/false).
 Copy the FULL question text, never shorten or use "...".
 Write all math in plain text. Do NOT use LaTeX or backslashes. Use alpha, theta, pi or the symbols α, θ, π; fractions as a/b; powers as x^2; roots as sqrt(x).

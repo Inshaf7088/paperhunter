@@ -1,5 +1,10 @@
 import { GoogleGenAI } from '@google/genai'
 import { EXTRACT_QUESTIONS_PROMPT, EXTRACT_TOPICS_PROMPT } from './prompts.js'
+import {
+  MAX_IMAGES_PER_CALL,
+  extractDocxText,
+  resizeImageToJpeg,
+} from './files.js'
 
 export const GEMINI_KEY_STORAGE = 'paperhunter_gemini_key'
 export const NO_GEMINI_KEY_MESSAGE =
@@ -75,12 +80,12 @@ function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms))
 }
 
-function fileToBase64(file) {
+function blobToBase64(blob) {
   return new Promise((resolve, reject) => {
     const reader = new FileReader()
-    reader.onload = () => resolve(reader.result.split(',')[1])
-    reader.onerror = () => reject(new Error('Could not read the PDF file.'))
-    reader.readAsDataURL(file)
+    reader.onload = () => resolve(String(reader.result).split(',')[1])
+    reader.onerror = () => reject(new Error('Could not read the file.'))
+    reader.readAsDataURL(blob)
   })
 }
 
@@ -200,7 +205,7 @@ async function generateWithFallback(contents, onStatus, responseSchema) {
 
 async function buildPdfPart(file) {
   if ((file?.size ?? 0) <= INLINE_PDF_MAX_BYTES) {
-    const base64 = await fileToBase64(file)
+    const base64 = await blobToBase64(file)
     return { inlineData: { mimeType: 'application/pdf', data: base64 } }
   }
 
@@ -276,67 +281,139 @@ async function generateJsonWithRetry(
   throw error
 }
 
-const COMPLETENESS_PROMPT = (existingSummary) => `You are checking an exam paper PDF for missing questions.
+const COMPLETENESS_PROMPT = (existingSummary) => `You are checking an exam paper file for missing questions.
 Here is the JSON list of questions already extracted:
 ${existingSummary}
 
-Compare this list with the full PDF. Return ONLY a JSON array of questions that are in the PDF but missing from the list, using the same object shape. If none are missing, return [].
+Compare this list with the full file. Return ONLY a JSON array of questions that are in the file but missing from the list, using the same object shape. If none are missing, return [].
+If the file is a set of images, page is the image number (1 for the first image, 2 for the second...). Otherwise page is null.
 Write all math in plain text. Do NOT use LaTeX or backslashes. Use alpha, theta, pi or the symbols α, θ, π; fractions as a/b; powers as x^2; roots as sqrt(x).
 No explanation, no markdown fences.`
 
-export async function extractQuestions(file, paperName, allowedTopics = [], onStatus) {
+// Build Gemini content parts for one upload source.
+// Returns a list of chunks. Each chunk is a list of parts for one Gemini call.
+async function buildSourceChunks(source) {
+  const files = source?.files ?? []
+  if (files.length === 0) throw new Error('No file to read.')
+
+  if (source.kind === 'pdf') {
+    return [[await buildPdfPart(files[0])]]
+  }
+
+  if (source.kind === 'images') {
+    const parts = []
+    for (const file of files) {
+      const resized = await resizeImageToJpeg(file)
+      const data = await blobToBase64(resized)
+      parts.push({ inlineData: { mimeType: 'image/jpeg', data } })
+    }
+    const chunks = []
+    for (let i = 0; i < parts.length; i += MAX_IMAGES_PER_CALL) {
+      chunks.push(parts.slice(i, i + MAX_IMAGES_PER_CALL))
+    }
+    return chunks
+  }
+
+  let text = ''
+  if (source.kind === 'text') {
+    text = await files[0].text()
+  } else if (source.kind === 'docx') {
+    text = await extractDocxText(files[0])
+  } else {
+    throw new Error('This file type is not supported. Please export it as a PDF.')
+  }
+
+  if (!text.trim()) throw new Error('This file is empty.')
+  return [[{ text }]]
+}
+
+function imageChunkNote(count) {
+  return `This upload is a set of ${count} image(s) of one document, in order. Number them 1 to ${count}. The "page" field of each question must be the image number where the question starts (1 for the first image, 2 for the second...).`
+}
+
+function shiftQuestionPages(questions, offset) {
+  if (!offset) return questions
+  return questions.map((q) => {
+    const page = Number(q?.page)
+    if (!Number.isFinite(page) || page <= 0) return q
+    return { ...q, page: page + offset }
+  })
+}
+
+export async function extractQuestions(source, paperName, allowedTopics = [], onStatus) {
   onStatus?.('Reading paper...')
-  const pdfPart = await buildPdfPart(file)
+  const chunks = await buildSourceChunks(source)
+  const isImages = source?.kind === 'images'
 
-  const { parsed: initial, response } = await generateJsonWithRetry(
-    [
-      {
-        role: 'user',
-        parts: [pdfPart, { text: EXTRACT_QUESTIONS_PROMPT(allowedTopics) }],
-      },
-    ],
-    onStatus,
-    {
-      responseSchema: QUESTION_SCHEMA,
-      validate: Array.isArray,
-      errorMessage: 'Could not read this paper, please click Re-extract',
-    },
-  )
-
-  console.log('finishReason:', response.candidates?.[0]?.finishReason)
-  console.log('usageMetadata:', response.usageMetadata)
-  console.log('parsed questions:', initial.length)
-
-  let questions = initial
+  let questions = []
   let warning = false
+  let firstResponse = null
 
-  try {
-    onStatus?.('Checking for missing questions...')
-    const summary = JSON.stringify(
-      initial.map((q) => ({
-        question_no: q?.question_no ?? '',
-        text: String(q?.text ?? '').slice(0, 120),
-      })),
-    )
-    const { parsed: extra } = await generateJsonWithRetry(
+  for (let chunkIndex = 0; chunkIndex < chunks.length; chunkIndex += 1) {
+    const chunkParts = chunks[chunkIndex]
+    const offset = isImages ? chunkIndex * MAX_IMAGES_PER_CALL : 0
+    const note = isImages ? imageChunkNote(chunkParts.length) : ''
+    const promptText = note
+      ? `${note}\n\n${EXTRACT_QUESTIONS_PROMPT(allowedTopics)}`
+      : EXTRACT_QUESTIONS_PROMPT(allowedTopics)
+
+    if (chunks.length > 1) {
+      onStatus?.(`Reading part ${chunkIndex + 1} of ${chunks.length}...`)
+    }
+
+    const { parsed: initial, response } = await generateJsonWithRetry(
       [
         {
           role: 'user',
-          parts: [pdfPart, { text: COMPLETENESS_PROMPT(summary) }],
+          parts: [...chunkParts, { text: promptText }],
         },
       ],
       onStatus,
       {
         responseSchema: QUESTION_SCHEMA,
         validate: Array.isArray,
-        errorMessage: 'Could not check for missing questions.',
+        errorMessage: 'Could not read this paper, please click Re-extract',
       },
     )
-    questions = mergeMissingQuestions(initial, extra)
-  } catch (error) {
-    if (isNoKeyError(error)) throw error
-    warning = true
+
+    if (!firstResponse) firstResponse = response
+
+    let part = shiftQuestionPages(initial, offset)
+
+    try {
+      onStatus?.('Checking for missing questions...')
+      const summary = JSON.stringify(
+        initial.map((q) => ({
+          question_no: q?.question_no ?? '',
+          text: String(q?.text ?? '').slice(0, 120),
+        })),
+      )
+      const { parsed: extra } = await generateJsonWithRetry(
+        [
+          {
+            role: 'user',
+            parts: [...chunkParts, { text: COMPLETENESS_PROMPT(summary) }],
+          },
+        ],
+        onStatus,
+        {
+          responseSchema: QUESTION_SCHEMA,
+          validate: Array.isArray,
+          errorMessage: 'Could not check for missing questions.',
+        },
+      )
+      part = mergeMissingQuestions(part, shiftQuestionPages(extra, offset))
+    } catch (error) {
+      if (isNoKeyError(error)) throw error
+      warning = true
+    }
+
+    questions = mergeMissingQuestions(questions, part)
   }
+
+  console.log('finishReason:', firstResponse?.candidates?.[0]?.finishReason)
+  console.log('usageMetadata:', firstResponse?.usageMetadata)
+  console.log('parsed questions:', questions.length)
 
   return {
     questions: questions.map((q) => ({ ...q, paper_name: paperName })),
@@ -344,32 +421,54 @@ export async function extractQuestions(file, paperName, allowedTopics = [], onSt
   }
 }
 
-export async function extractTopicsFromNotes(file, onStatus) {
-  const pdfPart = await buildPdfPart(file)
+export async function extractTopicsFromNotes(source, onStatus) {
+  const chunks = await buildSourceChunks(source)
+  const isImages = source?.kind === 'images'
+  const byTopic = new Map()
 
-  const { parsed } = await generateJsonWithRetry(
-    [
+  for (let chunkIndex = 0; chunkIndex < chunks.length; chunkIndex += 1) {
+    const chunkParts = chunks[chunkIndex]
+    if (chunks.length > 1) {
+      onStatus?.(`Reading part ${chunkIndex + 1} of ${chunks.length}...`)
+    }
+    const note = isImages ? `${imageChunkNote(chunkParts.length)}\n\n` : ''
+
+    const { parsed } = await generateJsonWithRetry(
+      [
+        {
+          role: 'user',
+          parts: [...chunkParts, { text: `${note}${EXTRACT_TOPICS_PROMPT}` }],
+        },
+      ],
+      onStatus,
       {
-        role: 'user',
-        parts: [pdfPart, { text: EXTRACT_TOPICS_PROMPT }],
+        responseSchema: TOPIC_SCHEMA,
+        validate: Array.isArray,
+        errorMessage: 'Could not read this note, please upload it again.',
       },
-    ],
-    onStatus,
-    {
-      responseSchema: TOPIC_SCHEMA,
-      validate: Array.isArray,
-      errorMessage: 'Could not read this note, please upload it again.',
-    },
-  )
+    )
 
-  return parsed
-    .map((item) => ({
-      topic: String(item?.topic ?? '').trim(),
-      subtopics: Array.isArray(item?.subtopics)
+    for (const item of parsed) {
+      const topic = String(item?.topic ?? '').trim()
+      if (!topic) continue
+      const key = topic.toLowerCase()
+      const existing = byTopic.get(key)
+      const subtopics = Array.isArray(item?.subtopics)
         ? item.subtopics.map((sub) => String(sub).trim()).filter(Boolean)
-        : [],
-    }))
-    .filter((item) => item.topic)
+        : []
+      if (!existing) {
+        byTopic.set(key, { topic, subtopics: [...new Set(subtopics)] })
+      } else {
+        for (const sub of subtopics) {
+          if (!existing.subtopics.some((s) => s.toLowerCase() === sub.toLowerCase())) {
+            existing.subtopics.push(sub)
+          }
+        }
+      }
+    }
+  }
+
+  return [...byTopic.values()]
 }
 
 export async function aiSearchQuestions(userQuery, questions, studiedTopics = [], onStatus) {
