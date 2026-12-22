@@ -373,6 +373,86 @@ select {
   transition: transform 0.18s ease, border-color 0.18s ease, box-shadow 0.18s ease;
 }
 
+.subject-card-link {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  flex: 1;
+  color: inherit;
+  text-decoration: none;
+}
+
+.card-menu {
+  position: absolute;
+  top: 10px;
+  right: 10px;
+  z-index: 2;
+}
+
+.card-menu-btn {
+  padding: 2px 10px;
+  line-height: 1.2;
+  font-size: 1rem;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: rgba(255, 255, 255, 0.06);
+  color: var(--text-strong);
+  cursor: pointer;
+}
+
+.card-menu-list {
+  position: absolute;
+  right: 0;
+  top: calc(100% + 4px);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 4px;
+  min-width: 110px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: rgba(18, 18, 30, 0.98);
+  box-shadow: 0 16px 34px -20px rgba(0, 0, 0, 0.8);
+}
+
+.card-menu-list button {
+  text-align: left;
+  padding: 6px 10px;
+  border-radius: 7px;
+  border: none;
+  background: transparent;
+  color: var(--text-strong);
+  cursor: pointer;
+  font-size: 0.85rem;
+}
+
+.card-menu-list button:hover {
+  background: rgba(255, 255, 255, 0.08);
+}
+
+.card-menu-list .danger-item {
+  color: var(--danger);
+}
+
+.confirm-modal {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  width: min(460px, 100%);
+  padding: 18px;
+  background: rgba(18, 18, 30, 0.96);
+}
+
+.danger-zone {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 16px;
+  border-color: rgba(251, 113, 133, 0.3);
+}
+
 .subject-card::after {
   content: '';
   position: absolute;

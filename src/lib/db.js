@@ -31,12 +31,18 @@ function newId() {
 
 export async function listSubjects() {
   const db = await dbPromise
-  const subjects = await db.getAll('subjects')
-  const questions = await db.getAll('questions')
+  const [subjects, papers, questions, notes] = await Promise.all([
+    db.getAll('subjects'),
+    db.getAll('papers'),
+    db.getAll('questions'),
+    db.getAll('notes'),
+  ])
 
   return subjects.map((subject) => ({
     ...subject,
+    paperCount: papers.filter((p) => p.subjectId === subject.id).length,
     questionCount: questions.filter((q) => q.subjectId === subject.id).length,
+    noteCount: notes.filter((n) => n.subjectId === subject.id).length,
   }))
 }
 
@@ -50,6 +56,59 @@ export async function addSubject(name) {
   const subject = { id: newId(), name, createdAt: Date.now() }
   await db.put('subjects', subject)
   return subject
+}
+
+export async function renameSubject(subjectId, name) {
+  const clean = String(name ?? '').trim()
+  if (!clean) throw new Error('Subject name cannot be empty.')
+  const db = await dbPromise
+  const subject = await db.get('subjects', subjectId)
+  if (!subject) throw new Error('Subject not found.')
+  const updated = { ...subject, name: clean }
+  await db.put('subjects', updated)
+  return updated
+}
+
+export async function deleteSubject(subjectId) {
+  const db = await dbPromise
+  const tx = db.transaction(
+    ['subjects', 'papers', 'questions', 'notes', 'files', 'searchCache'],
+    'readwrite',
+  )
+
+  const paperIds = new Set()
+  const paperStore = tx.objectStore('papers')
+  let paperCursor = await paperStore.index('subjectId').openCursor(subjectId)
+  while (paperCursor) {
+    paperIds.add(paperCursor.value.id)
+    await paperCursor.delete()
+    paperCursor = await paperCursor.continue()
+  }
+
+  const questionStore = tx.objectStore('questions')
+  let questionCursor = await questionStore.index('subjectId').openCursor(subjectId)
+  while (questionCursor) {
+    await questionCursor.delete()
+    questionCursor = await questionCursor.continue()
+  }
+
+  const noteStore = tx.objectStore('notes')
+  let noteCursor = await noteStore.index('subjectId').openCursor(subjectId)
+  while (noteCursor) {
+    await noteCursor.delete()
+    noteCursor = await noteCursor.continue()
+  }
+
+  const files = await tx.objectStore('files').getAll()
+  for (const file of files) {
+    if (file.subjectId === subjectId || paperIds.has(file.id)) {
+      await tx.objectStore('files').delete(file.id)
+    }
+  }
+
+  await tx.objectStore('subjects').delete(subjectId)
+  await tx.objectStore('searchCache').clear()
+  await tx.done
 }
 
 export async function listPapers(subjectId) {

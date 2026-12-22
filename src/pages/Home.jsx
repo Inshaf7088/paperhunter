@@ -1,6 +1,15 @@
 import { useEffect, useRef, useState } from 'react'
 import { Link } from 'react-router-dom'
-import { addSubject, exportData, importData, listSubjects, validateBackup } from '../lib/db.js'
+import {
+  addSubject,
+  deleteSubject,
+  exportData,
+  importData,
+  listSubjects,
+  renameSubject,
+  validateBackup,
+} from '../lib/db.js'
+import { DeleteSubjectDialog, RenameSubjectDialog } from '../components/SubjectDialogs.jsx'
 
 const LAST_EXPORT_KEY = 'paperhunter:lastExport'
 const BACKUP_REMINDER_MS = 7 * 24 * 60 * 60 * 1000
@@ -27,6 +36,9 @@ function Home() {
   const [pendingImport, setPendingImport] = useState(null)
   const [busy, setBusy] = useState(false)
   const [showBackupReminder, setShowBackupReminder] = useState(needsBackupReminder)
+  const [menuOpenId, setMenuOpenId] = useState(null)
+  const [renameTarget, setRenameTarget] = useState(null)
+  const [deleteTarget, setDeleteTarget] = useState(null)
   const fileInputRef = useRef(null)
 
   async function load() {
@@ -42,6 +54,46 @@ function Home() {
   useEffect(() => {
     load()
   }, [])
+
+  useEffect(() => {
+    if (!menuOpenId) return
+    function closeMenu() {
+      setMenuOpenId(null)
+    }
+    window.addEventListener('click', closeMenu)
+    return () => window.removeEventListener('click', closeMenu)
+  }, [menuOpenId])
+
+  async function handleRename(newName) {
+    if (!renameTarget) return
+    setBusy(true)
+    setError(null)
+    try {
+      await renameSubject(renameTarget.id, newName)
+      setRenameTarget(null)
+      await load()
+    } catch (err) {
+      setError(err.message || 'Could not rename the subject.')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  async function handleDelete() {
+    if (!deleteTarget) return
+    setBusy(true)
+    setError(null)
+    try {
+      await deleteSubject(deleteTarget.id)
+      setDeleteTarget(null)
+      setMessage(`Deleted subject '${deleteTarget.name}'.`)
+      await load()
+    } catch (err) {
+      setError(err.message || 'Could not delete the subject.')
+    } finally {
+      setBusy(false)
+    }
+  }
 
   async function handleSubmit(event) {
     event.preventDefault()
@@ -251,15 +303,82 @@ function Home() {
 
       <div className="subject-grid">
         {subjects.map((subject) => (
-          <Link key={subject.id} to={`/subject/${subject.id}`} className="glass subject-card">
-            <h2>{subject.name}</h2>
-            <p className="count">
-              {subject.questionCount} question{subject.questionCount === 1 ? '' : 's'}
-            </p>
-            <span className="card-arrow">Open</span>
-          </Link>
+          <div key={subject.id} className="glass subject-card">
+            <Link to={`/subject/${subject.id}`} className="subject-card-link">
+              <h2>{subject.name}</h2>
+              <p className="count">
+                {subject.questionCount} question{subject.questionCount === 1 ? '' : 's'}
+              </p>
+              <span className="card-arrow">Open</span>
+            </Link>
+            <div
+              className="card-menu"
+              onClick={(event) => event.stopPropagation()}
+            >
+              <button
+                type="button"
+                className="card-menu-btn"
+                aria-label={`Actions for ${subject.name}`}
+                aria-haspopup="menu"
+                aria-expanded={menuOpenId === subject.id}
+                onClick={() =>
+                  setMenuOpenId((current) => (current === subject.id ? null : subject.id))
+                }
+              >
+                &hellip;
+              </button>
+              {menuOpenId === subject.id && (
+                <div className="card-menu-list" role="menu">
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      setMenuOpenId(null)
+                      setRenameTarget(subject)
+                    }}
+                  >
+                    Rename
+                  </button>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className="danger-item"
+                    onClick={() => {
+                      setMenuOpenId(null)
+                      setDeleteTarget(subject)
+                    }}
+                  >
+                    Delete
+                  </button>
+                </div>
+              )}
+            </div>
+          </div>
         ))}
       </div>
+
+      {renameTarget && (
+        <RenameSubjectDialog
+          subject={renameTarget}
+          onSave={handleRename}
+          onClose={() => setRenameTarget(null)}
+          busy={busy}
+        />
+      )}
+
+      {deleteTarget && (
+        <DeleteSubjectDialog
+          subject={deleteTarget}
+          counts={{
+            papers: deleteTarget.paperCount,
+            questions: deleteTarget.questionCount,
+            notes: deleteTarget.noteCount,
+          }}
+          onConfirm={handleDelete}
+          onClose={() => setDeleteTarget(null)}
+          busy={busy}
+        />
+      )}
     </section>
   )
 }
